@@ -1,0 +1,251 @@
+##Project script
+
+// Temperature / sex determination in nests
+
+
+//creating the points of the nesting beaches with their buffers
+
+var raine = ee.Feature(ee.Geometry.Point([144.034, -11.589]).buffer(20000), {site: 'Raine Island'});
+var heron = ee.Feature(ee.Geometry.Point([151.915, -23.442]).buffer(20000), {site: 'Heron Island'});
+var monrepos = ee.Feature(ee.Geometry.Point([152.438, -24.812]).buffer(20000), {site: 'Mon Repos'});
+
+var nesting_beaches = ee.FeatureCollection([raine, heron, monrepos]);
+
+print(nesting_beaches) //checking it worked
+
+//Showing them in the map:
+
+Map.setCenter(148, -18, 5);
+Map.addLayer(nesting_beaches, {color: 'red'}, 'Nesting Beaches');
+
+//1 image per month:
+var data = ee.ImageCollection('ECMWF/ERA5/MONTHLY')
+  .filterDate('1982-01-01', '2020-05-01')
+  .select('mean_2m_air_temperature')
+  
+//monthly table to export to excel for later analyses with r studio
+
+var monthly_table = ee.FeatureCollection(
+
+  data.map(function(image) {
+
+    // Get date information
+    var date = ee.Date(image.get('system:time_start'));
+
+    var year = date.get('year');
+    var month = date.get('month');
+
+    // Extract temperature for each nesting beach
+    var monthly_values = image.reduceRegions({
+      collection: nesting_beaches,
+      reducer: ee.Reducer.mean(),
+      scale: 27830
+    });
+
+    // Add year and month to each feature
+    return monthly_values.map(function(feature) {
+
+      return feature.set({
+        'year': year,
+        'month': month,
+        'date': date.format('YYYY-MM')
+      });
+
+    });
+
+  }).flatten()
+
+);
+
+
+
+print('Meses:', data.size());
+print('Tabla:', monthly_table);
+
+
+Export.table.toDrive({
+  collection: monthly_table,
+  description: 'ERA5_monthly_temperature_by_site',
+  fileFormat: 'CSV',
+  selectors: ['site', 'year', 'month', 'date', 'mean']
+});
+
+
+// here we created a table with the data per month per year per site
+
+//SEASONS OF INCUBATION ALONG THE YEARS
+
+
+var START_YEAR = 1982
+var END_YEAR   = 2019 //last season is 2019 to 2020, we don't have all the information of the 2020 season (no data for 2021)
+
+
+
+var incubation_months = ee.List([11, 12, 1, 2, 3]);
+
+
+//to each map we are going to give it a month and a season tag (this is the year that nesting season started)
+
+
+var incubation_seasons = data.map(function(image) { //we are saying do the operations that i'm going to tell you to all the images
+  var date =  ee.Date(image.get('system:time_start'))//get the start date of this image and convert it to a date 'mode' (now the system recognizes  the property as a date),
+  var month = date.get('month'); // we say to just get the month (.get)
+  var year = date.get('year');
+  var season = ee.Number(ee.Algorithms.If(month.gte(11), year, year.subtract(1)));
+  return image.set({month: month, season: season}); //.set to give a property to the image
+}).filter(ee.Filter.inList('month', incubation_months));
+
+print('Months per season:', incubation_seasons.aggregate_histogram('season'));
+print('Original collection:', data.size());
+print('Incubation collection:', incubation_seasons.size()); // expected: 38 seasons x 5 months = 190
+
+
+// TEMPERATURE PER SEASON 
+var seasons = ee.List.sequence(START_YEAR, END_YEAR);
+
+var seasonal_images = ee.ImageCollection.fromImages(
+  seasons.map(function (season) {
+    var season_data = incubation_seasons.filter(ee.Filter.eq('season', season));
+    var seasonal_mean = season_data.mean().subtract(273.15).rename('temp');
+    return seasonal_mean.set({season: season, n_months: season_data.size()});
+  })
+);
+
+print('Seasons: ', seasonal_images.size());         
+print('Months per season', seasonal_images.aggregate_array('n_months'));
+
+
+//TABLE OF TEMPERATURE OF SEASON PER BEACH
+
+var seasonal_table = seasonal_images.map(function (img) {
+  return img.reduceRegions({
+    collection: nesting_beaches,
+    reducer: ee.Reducer.mean(),
+    scale: 27830
+  }).map(function (f) {
+    return f.set({season: img.get('season'), temp_c: f.get('mean')});
+  });
+}).flatten(); //flatten adds the tables all together to just form one big one
+
+print('Table per season', seasonal_table.limit(5));
+
+Export.table.toDrive({
+  collection: seasonal_table,
+  description: 'ERA5_incubation_season_mean_by_site',
+  fileFormat: 'CSV',
+  selectors: ['site', 'season', 'temp_c']
+});
+
+// MAP OF DIFFERENCE BETWEEN SEASONS
+
+var first_season = ee.Image(seasonal_images.filter(ee.Filter.eq('season', START_YEAR)).first()); //take the one that has the number of start year
+var last_season  = ee.Image(seasonal_images.filter(ee.Filter.eq('season', END_YEAR)).first());
+
+var difference = last_season.subtract(first_season).rename('difference');
+
+var palette = ['#2c7bb6', '#abd9e9', '#ffffff', '#fdae61', '#d7191c']
+
+Map.addLayer(difference, {min: -2, max: 2, palette: palette},
+  'Difference (°C) per season ' + END_YEAR + ' - ' + START_YEAR, true, 0.85);
+  
+ print('Difference (°C) per beach:',
+  difference.reduceRegions({collection: nesting_beaches, reducer: ee.Reducer.mean(), scale: 27830})
+    .select(['site', 'mean'], null, false));
+
+// TREND PER DECADE
+
+//first we add the year to the seasonal_images image collection
+var with_year = seasonal_images.map(function (img) {
+  var year_layer = ee.Image.constant(ee.Number(img.get('season'))).float().rename('year');
+  return year_layer.addBands(img.select('temp'))});
+
+var trend_per_decade = with_year.reduce(ee.Reducer.linearFit())
+  .select('scale')
+  .multiply(10)
+  .rename('trend');
+  
+Map.addLayer(trend_per_decade, {min: -0.5, max: 0.5, palette: palette},
+  'Tendency (°C per decade), ' + START_YEAR + '-' + END_YEAR, true, 0.85);
+
+print('Tendency (°C per decade) by beach:',
+  trend_per_decade.reduceRegions({collection: nesting_beaches, reducer: ee.Reducer.mean(), scale: 27830})
+    .select(['site', 'mean'], null, false));
+
+
+// LEGEND
+
+// makeLegend is a function that takes a title, minimum value, maximum value and position, and returns a small panel with a colour bar and its values.
+
+function makeLegend(title, minValue, maxValue, position) {
+  var colorBar = ui.Thumbnail({
+    image: ee.Image.pixelLonLat().select('longitude'),
+    params: {bbox: [0, 0, 1, 0.1], dimensions: '600x16', format: 'png',
+             min: 0, max: 1, palette: palette},
+    style: {stretch: 'horizontal', margin: '2px 8px', maxHeight: '24px'}
+  });
+
+  // The three values displayed below the colour bar are: minimum, zero and maximum.
+  var numbers = ui.Panel({
+    widgets: [
+      ui.Label(String(minValue), {fontSize: '11px', margin: '0 8px'}),
+      ui.Label('0', {fontSize: '11px', margin: '0 8px', textAlign: 'center', stretch: 'horizontal'}),
+      ui.Label('+' + maxValue, {fontSize: '11px', margin: '0 8px'})
+    ],
+    layout: ui.Panel.Layout.flow('horizontal'),
+    style: {stretch: 'horizontal'}
+  });
+
+  // The panel combines the title, colour bar and values, and is placed in the selected corner.
+   return ui.Panel({
+    widgets: [ui.Label(title, {fontWeight: 'bold', fontSize: '12px', margin: '4px 8px 0'}), colorBar, numbers],
+    style: {position: position, padding: '4px'}
+  });
+}
+
+Map.addLayer(nesting_beaches.style({color: 'black', fillColor: '00000000', width: 2}),
+  {}, 'Nesting Beaches (circles)');
+
+
+//Map.add(makeLegend('Difference of Air Temperature (°C) between 1982 and 2019', -2, 2, 'bottom-left'));
+
+Map.add(makeLegend('Temperature (°C) trend per decade', -0.5, 0.5, 'bottom-right'));
+
+var text = require('users/gena/packages:text');
+
+// Text size on the map depends on the zoom level used when running the script.
+var escala = Map.getScale() * 1;
+
+// Name and position of each label. The "+0.3" shifts the text eastwards, placing it NEXT TO the circle rather than on top of it. Adjust this value if needed.
+
+var etiquetas = [
+  {nombre: 'Raine Island', lon: 144.034 + 0.3, lat: -11.589},
+  {nombre: 'Heron Island', lon: 151.915 + 0.3, lat: -23.442},
+  {nombre: 'Mon Repos',    lon: 152.438 + 0.3, lat: -24.812}
+];
+
+var imagenes_texto = etiquetas.map(function (e) {
+  return text.draw(e.nombre, ee.Geometry.Point([e.lon, e.lat]), escala, {
+    fontSize:10, textColor: 'ffffff', outlineColor: '000000', outlineWidth: 1.5, outlineOpacity: 0.8
+  });
+});
+
+Map.addLayer(ee.ImageCollection(imagenes_texto).mosaic(), {}, 'Beach names');
+
+
+var march2019 = ee.Image('ECMWF/ERA5/MONTHLY/201903')
+
+var temperature = march2019.select('mean_2m_air_temperature');
+var temperature_celsius = temperature.subtract(273.15);
+var temperature_vis = {
+  min: 15,
+  max: 32,
+  palette: ['blue', 'cyan', 'yellow', 'orange', 'red']
+};
+
+// Display temperature on the map
+
+Map.addLayer(
+  temperature_celsius,
+  temperature_vis,
+  'Temperature March 2019 (°C)'
+);
