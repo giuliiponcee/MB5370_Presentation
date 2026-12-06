@@ -1,0 +1,173 @@
+---
+title: "Feeling the Heat"
+author: "Giuliana Ponce"
+format:
+  html: 
+    code-fold: true
+    code-summary: "Show code"
+    code-tools: true
+    toc: true
+    toc-depth: 3
+    toc-location: left
+    toc-title: "Contents"
+    smooth-scroll: true
+    css: styles.css
+    include-after-body: fold.html
+editor: visual
+---
+
+
+
+### 1. Load the data
+
+I imported the CSV file exported from Google Earth Engine. It contains the mean air temperature for each incubation season (November to March) at each beach, from 1982 to 2019.
+
+```{r}
+library(tidyverse)
+
+datos <- read_csv(
+  "ERA5_incubation_season_mean_by_site.csv",
+  show_col_types = FALSE
+)
+
+datos <- datos %>%
+  select(site, season, temp_c) %>%
+  mutate(
+    season = as.numeric(season),
+    temp_c = as.numeric(temp_c)
+  ) %>%
+  drop_na()
+
+head(datos)
+```
+
+### 2. Temperature trends
+
+I used linear regression to calculate the rate of warming at each beach. The slope represents the temperature increase per year, which I converted into degrees Celsius per decade.
+
+I also used the Kendall test to check whether the temperature showed a significant increasing trend.
+
+```{r}
+resultados <- datos %>%
+  group_by(site) %>%
+  group_modify(~ {
+
+    modelo <- lm(temp_c ~ season, data = .x)
+    resumen <- summary(modelo)
+
+    pendiente <- coef(modelo)["season"]
+    intervalo <- confint(modelo)["season", ]
+
+    kendall <- cor.test(
+      .x$season,
+      .x$temp_c,
+      method = "kendall",
+      exact = FALSE
+    )
+
+    tibble(
+      warming_per_decade = pendiente * 10,
+      lower_CI = intervalo[1] * 10,
+      upper_CI = intervalo[2] * 10,
+      p_regression = resumen$coefficients["season", "Pr(>|t|)"],
+      kendall_tau = unname(kendall$estimate),
+      p_kendall = kendall$p.value
+    )
+  }) %>%
+  ungroup()
+
+resultados %>%
+  mutate(
+    warming_per_decade = round(warming_per_decade, 2),
+    lower_CI = round(lower_CI, 2),
+    upper_CI = round(upper_CI, 2),
+    kendall_tau = round(kendall_tau, 2)
+  )
+
+write_csv(resultados, "resultados.csv")
+```
+
+### 3. Comparison between beaches
+
+I compared a model with a common warming rate against a model allowing each beach to have a different warming rate.
+
+This helped determine whether the rate of warming was significantly different between the three beaches.
+
+```{r}
+modelo_comun <- lm(temp_c ~ season + site, data = datos)
+
+modelo_diferente <- lm(temp_c ~ season * site, data = datos)
+
+comparacion <- anova(modelo_comun, modelo_diferente)
+
+comparacion
+```
+
+### 4. Temperature trend graph
+
+Finally, I created a graph showing the temperature changes over time for each beach. The points represent individual incubation seasons, and the blue line shows the linear warming trend.
+
+```{r}
+etiquetas <- resultados %>%
+  mutate(
+    texto = paste0(
+      round(warming_per_decade, 2),
+      " °C per decade\np = ",
+      ifelse(p_regression < 0.001,
+             "< 0.001",
+             round(p_regression, 3))
+    )
+  )
+
+grafico <- ggplot(datos, aes(x = season, y = temp_c)) +
+
+  geom_point(colour = "grey30", size = 2) +
+
+  geom_smooth(
+    method = "lm",
+    formula = y ~ x,
+    colour = "#2c7bb6",
+    fill = "#2c7bb6",
+    alpha = 0.2,
+    linewidth = 1.2
+  ) +
+
+  geom_text(
+    data = etiquetas,
+    aes(x = -Inf, y = Inf, label = texto),
+    hjust = -0.05,
+    vjust = 1.5,
+    size = 4,
+    inherit.aes = FALSE
+  ) +
+
+  facet_wrap(~ site, ncol = 1) +
+
+  labs(
+    title = "Incubation-season air temperature is rising at all three beaches",
+    subtitle = "Mean November-March air temperature at 2 m (ERA5), 1982-2019",
+    x = "Season start year",
+    y = "Temperature (°C)"
+  ) +
+
+  theme_minimal(base_size = 13) +
+
+  theme(
+    plot.title = element_text(face = "bold"),
+    strip.text = element_text(face = "bold")
+  )
+
+grafico
+
+ggsave(
+  "fig_tendencias.png",
+  grafico,
+  width = 8,
+  height = 9,
+  dpi = 300
+)
+```
+
+### 5. Summary
+
+The analysis was used to identify warming trends during the incubation season at the three nesting beaches. Linear regression estimated the rate of warming, while the Kendall test provided an additional check of the trends. The comparison between models was used to assess whether warming rates differed between beaches.
